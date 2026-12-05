@@ -1643,79 +1643,19 @@ export class CodelyAdapter extends LlmAdapter {
   }
 
   /**
-   * 目录出口（`loadCatalog` 与 `syncCatalog` 都走这里 ⇒ 过滤只需一处）。
+   * 目录出口（`loadCatalog` 与 `syncCatalog` 都走这里 ⇒ 无需在别处过滤）。
    *
-   * ## ⚠️ 为什么必须筛掉「目录里有、但团队无权访问」的模型（2026-10-20 实测）
-   *
-   * `/api/model-status` 下发的是**全局目录**，团队授权在网关侧**另判**。同一账号实
-   * 测（`tmp-probe-models` 逐模型打 `/v1/chat/completions`）：
-   *
-   * | 模型 | 结果 |
-   * |---|---|
-   * | `codely-core` / `codely-basic` / `codely-flash` / `codely-air` / `codely-vl` | **200** |
-   * | `DeepSeek-V4.1-Flash` / `GLM-5.3-FLASH` / `KIMI-K3` | **401 `team_model_access_denied`** |
-   *
-   * 上游原文：`team not allowed to access model. This team can only access
-   * models=['alias-only-proxy-models']`。即 `codely-*` 是本渠道**自有别名**
-   * （前缀 = provider id），公共模型名需要团队额外授权。
-   *
-   * **不过滤的后果**（真实报障 2026-10-20「不然怎么使用」）：用户在选择器里选
-   * `DeepSeek-V4.1-Flash` ⇒ 每一轮都 `401` 直接失败，且目录里看着它是"可用"的。
-   *
-   * ⚠️ **这不是「临时故障隐藏模型」**（仓库反对那种隐藏：会让「模型消失」与
-   *    「模型下架」同形）—— 团队授权是**确定性**的、短期不变，隐藏是**准确表达**。
-   * ⚠️ **若某账号被授权了公共模型**：放宽下面这一行判据即可（目录仍从远端拉全量，
-   *    这里只是**出口**过滤，恢复时不必改数据源）。
-   * ⚠️ 判据只能按**前缀**：上游没有任何接口能查「本团队可用模型」，`/api/model-status`
-   *    只给全局目录。
+   * 2026-10-20 曾实测 `codely-*` 之外的公共模型（`DeepSeek-V4.1-Flash` /
+   * `GLM-5.3-FLASH` / `KIMI-K3`）返回 `401 team_model_access_denied`，当时按
+   * provider 前缀过滤掉。2026-12-05 用户明确要求「全部 8 个都显示」：目录
+   * 表达的是上游公开模型清单，团队授权在网关侧另判，故这里不再按前缀过滤；
+   * 选中公共模型若仍无权限，网关会返回明确的 `PERMISSION_DENIED`。
    */
   private catalogEntries(): readonly CatalogEntry[] {
     const source = this.remoteModels === undefined
       ? CODERLY.fallbackModels
       : this.remoteModels
-    const filtered = source
-      .filter((model) => model.id.toLowerCase().startsWith(`${CODERLY.id.toLowerCase()}-`))
-      .map((model) => this.toCatalogEntry(model))
-    /**
-     * ⚠️⚠️ **「远端读到了、但过滤后为空」必须回退兜底表**（2026-10-22 对抗审计 P1）。
-     *
-     * ## 缺陷
-     *
-     * 上面那句出口过滤按**前缀**（`codely-`）剔掉非本团队的模型，而
-     * `ensureRemoteModels` 的成功判据是「**原始** `models.length > 0`」⇒ 一旦上游
-     * 改了命名、或该团队只被授权公共模型（`DeepSeek-*` / `GLM-*`…），就会：
-     * `remoteModels` 非空（全是公共模型）⇒ 过滤后 `[]` ⇒ **兜底表永不生效**。
-     *
-     * 实测（远端下发 `[{modelGroup:'DeepSeek-V4.1-Flash'},{modelGroup:'GLM-5.3-FLASH'}]`）：
-     * ```
-     * listModels    = []
-     * listAllModels = []
-     * ```
-     * 对比「远端下发空数组」⇒ 正确回退兜底表。⇒「**远端读到了但过滤后为空**」与
-     * 「模型全下架」**同形**，面板显示「0 个模型」= 与本仓反复记录的
-     * 「空返回与无账号同形」完全同型；用户侧是「昨天还好好的，今天一个模型都没有」，
-     * **无日志无报错**。
-     *
-     * ## 判据
-     *
-     * 过滤结果为空 ⇒ 视为**读失败**（回退兜底表），并留一行 warn 说明「远端 N 条
-     * 全部被团队前缀过滤掉」—— 否则线上没人看得出发生了什么。
-     * ⚠️ 只在「确实用了远端」时才 warn（`source` 是兜底表时过滤结果不可能为空）。
-     */
-    if (filtered.length === 0 && this.remoteModels !== undefined) {
-      this.options.warn?.(
-        `[jet-hub] codely: 远端目录 ${this.remoteModels.length} 条全部被团队前缀`
-        + `（${CODERLY.id}-）过滤掉 ⇒ 回退编译期兜底表（面板不会显示 0 个模型）`,
-      )
-      // ⚠️ **回退也必须过同一道前缀过滤** —— 兜底表本身就含公共模型
-      //    （`DeepSeek-V4.1-Flash` / `GLM-5.3-FLASH` / `KIMI-K3`，共 8 条），
-      //    直接 `map` 会把它们也放进来 ⇒ 与「按团队前缀过滤」这条口径分叉。
-      //    过滤后是 5 条 `codely-*`（兜底表 8 条里那 5 条）。
-      return CODERLY.fallbackModels
-        .filter((model) => model.id.toLowerCase().startsWith(`${CODERLY.id.toLowerCase()}-`))
-        .map((model) => this.toCatalogEntry(model))
-    }
-    return filtered
+    return source.map((model) => this.toCatalogEntry(model))
   }
 
   /**

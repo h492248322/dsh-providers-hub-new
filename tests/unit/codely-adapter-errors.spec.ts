@@ -109,8 +109,9 @@ describe('Codely 推理错误归类', () => {
    * ④ **目录外模型 ⇒ 前置拦截**（不打上游）。
    *
    * 真实报障 2026-10-20：宿主记住了旧选择（`DeepSeek-V4.1-Flash`），
-   * 即使目录已清理，用户点发送仍会每轮 401。本条把「不在可用目录 ⇒ 直接报错
-   * 并列出可用项」钉成行为，且**断言零上游请求**（不浪费一次注定失败的网络往返）。
+   * 当时公共模型被目录过滤，故「不在可用目录 ⇒ 直接报错并列出可用项」且
+   * 零上游请求。2026-12-05 用户要求全部 8 个显示 ⇒ 公共模型已进目录，
+   * 本用例改用一个真正不在目录里的模型名来验证同一道前置校验。
    */
   it('④ 目录外模型 ⇒ 前置报错并列出可用模型（不发请求）', async () => {
     let chatCalled = 0
@@ -127,7 +128,7 @@ describe('Codely 推理错误归类', () => {
     })
     let caught: unknown
     try {
-      await drain(adapter, 'DeepSeek-V4.1-Flash')
+      await drain(adapter, 'Not-A-Codely-Model')
     } catch (error) {
       caught = error
     }

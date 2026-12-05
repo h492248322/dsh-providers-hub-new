@@ -126,24 +126,14 @@ function fakeCli(options: {
 }
 
 describe('Codely 适配器：目录', () => {
-  /**
-   * 本团队**可访问**的兜底模型（`codely-*` 前缀）。
-   *
-   * ⚠️ 2026-10-20 实测：公共模型名（`DeepSeek-V4.1-Flash` / `GLM-5.3-FLASH` /
-   *    `KIMI-K3`）对当前团队一律 `401 team_model_access_denied`，适配器已按
-   *    id 前缀过滤（见 `catalogEntries` 的注释表）⇒ 兜底表 8 个只剩 5 个。
-   */
-  const accessibleFallback = CODERLY.fallbackModels.filter((m) =>
-    m.id.toLowerCase().startsWith('codely-'))
-
-  it('① 远端可用 ⇒ 用远端目录（不是编译期兜底表），且团队无权的模型被过滤', async () => {
+  it('① 远端可用 ⇒ 用远端目录（不是编译期兜底表），公共模型不过滤', async () => {
     const adapter = adapterWith({ fetchImpl: fakeFetch(() => ({
       ok: true, status: 200, text: async () => REMOTE_OK,
     })) })
     const models = await adapter.listModels(CODERLY.id)
-    // 远端给了 `codely-basic` + `KIMI-K3`；后者团队无权（401 team_model_access_denied）
-    // ⇒ 目录里只应剩下前者。判据见 `catalogEntries` 的实测表。
-    expect(models.map((m) => m.id)).toEqual(['codely-basic'])
+    // 2026-12-05 用户要求「全部 8 个都显示」：远端给了 `codely-basic` + `KIMI-K3`，
+    // 两者都应进目录；团队授权仍由网关判，不在目录层隐藏。
+    expect(models.map((m) => m.id)).toEqual(['codely-basic', 'KIMI-K3'])
   })
 
   it('② 远端非 200 ⇒ 回退兜底表（8 个实测模型）', async () => {
@@ -151,8 +141,7 @@ describe('Codely 适配器：目录', () => {
       ok: false, status: 500, text: async () => 'boom',
     })) })
     const models = await adapter.listModels(CODERLY.id)
-    expect(models.length).toBe(accessibleFallback.length)
-    expect(models.map((m) => m.id)).toContain('codely-core')
+    expect(models.map((m) => m.id)).toEqual(CODERLY.fallbackModels.map((m) => m.id))
   })
 
   it('③ 远端不是 JSON ⇒ 回退兜底表（不抛错）', async () => {
@@ -160,14 +149,14 @@ describe('Codely 适配器：目录', () => {
       ok: true, status: 200, text: async () => '<html>维护中</html>',
     })) })
     await expect(adapter.listModels(CODERLY.id)).resolves.toHaveLength(
-      accessibleFallback.length,
+      CODERLY.fallbackModels.length,
     )
   })
 
   it('④ 没有凭据 ⇒ 仍返回兜底表（目录读不到不抛错）', async () => {
     const adapter = new CodelyAdapter({ credentialProvider: async () => undefined })
     await expect(adapter.listModels(CODERLY.id)).resolves.toHaveLength(
-      accessibleFallback.length,
+      CODERLY.fallbackModels.length,
     )
   })
 
@@ -464,19 +453,14 @@ describe('Codely 适配器：HTTP 推理的 chunk 形状（真实 BlockAssembler
 /**
  * ★★ **远端目录「读到了但被团队前缀过滤成空」必须回退兜底表**（2026-10-22 对抗审计 P1）。
  *
- * ## 修的那个真缺陷
+ * ## 2026-12-05 口径变更
  *
- * `catalogEntries()` 只判 `remoteModels === undefined` 才用兜底表，**没有**
- * 「远端读到但过滤后为空」这条腿 ⇒ 上游改命名、或该团队只被授权公共模型时，
- * 过滤结果 `[]` ⇒ **兜底表永不生效** ⇒ `listModels()` / `listAllModels()` 双双返回空。
- *
- * 实测（远端下发 `[{modelGroup:'DeepSeek-V4.1-Flash'},{modelGroup:'GLM-5.3-FLASH'}]`）：
- * 修复前 `listModels = []`、`listAllModels = []`；而「远端下发空数组」那格是正确回退的
- * ⇒ **「读到了但过滤后为空」与「模型全下架」同形**，面板显示「0 个模型」，
- * 与本仓反复记录的「空返回与无账号同形」完全同型，且**无日志无报错**。
+ * 用户要求 Codely 目录「全部 8 个都显示」，不再按 `codely-` 前缀过滤公共模型。
+ * 本用例保留来锁住「远端目录非空时目录不为空」：远端只给公共模型时，选择器
+ * 也应显示这两个模型，而不是回退兜底表。
  */
-describe('Codely 适配器：远端目录全被团队前缀过滤掉 ⇒ 回退兜底表', () => {
-  it('★★ 远端只下发公共模型 ⇒ 目录不得为空（回退兜底表 + 留一行 warn）', async () => {
+describe('Codely 适配器：远端目录只下发公共模型 ⇒ 仍按远端目录展示', () => {
+  it('★★ 远端只下发公共模型 ⇒ 目录含这些模型', async () => {
     const warnings: string[] = []
     const fetchImpl = (async (url: string) => {
       if (String(url).includes('/api/model-status')) {
@@ -502,12 +486,11 @@ describe('Codely 适配器：远端目录全被团队前缀过滤掉 ⇒ 回退�
       warn: (message: string) => { warnings.push(message) },
     })
 
-    // ⚠️ 先触发一次目录读取（远端「成功」但不含任何 codely-* 前缀）。
+    // 先触发一次目录读取（远端「成功」且只给公共模型）。
     await adapter.listModels({} as never).catch(() => undefined)
     const all = adapter.listAllModels()
-    expect(all.length, '⚠️⚠️ 目录不得为空（原缺陷：过滤成空后兜底表不生效）').toBeGreaterThan(0)
-    expect(all.every((m) => m.id.toLowerCase().startsWith('codely-')), '回退的必须是兜底表里的 codely-* 模型').toBe(true)
-    expect(warnings.some((w) => w.includes('过滤')), '必须留一行 warn（否则线上「0 个模型」且无日志）').toBe(true)
+    expect(all.map((m) => m.id)).toEqual(['DeepSeek-V4.1-Flash', 'GLM-5.3-FLASH'])
+    expect(warnings.some((w) => w.includes('过滤')), '不过滤公共模型时不应留过滤告警').toBe(false)
   })
 })
 
